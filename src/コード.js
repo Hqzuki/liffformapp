@@ -431,6 +431,138 @@ function sortAndHideBeforeThisMonth() {
 }
 
 // ================================
+// 前年以前の明細を「内訳_YYYY」へ年ごとに移し、シートを非表示にする。
+// 毎月1日に自動実行（setupArchiveTrigger で予約）。手動実行もできる。
+// 年シートの集計数式が内訳を参照するため、書き込みのたびに再計算が走る。
+// 内訳全体の並べ替えやセルごとの更新を避け、1年分ずつ「コピー→削除」を確定させる。
+// 途中で止まっても、次回の実行で後始末してから続きを行う。
+// ================================
+const ARCHIVE_PENDING = 'ARCHIVE_PENDING';
+
+function archivePastDetails() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30 * 1000);
+  try {
+    const sheet = getSheetUchiwake_();
+    if (!sheet) throw new Error("シート「内訳」が見つかりません。");
+    const ss = sheet.getParent();
+    const props = PropertiesService.getScriptProperties();
+    const timeZone = ss.getSpreadsheetTimeZone();
+    const currentYear = Utilities.formatDate(new Date(), timeZone, 'yyyy');
+    const lastColumn = sheet.getLastColumn();
+    recoverArchive_(ss, sheet, props, timeZone);
+    let moved = 0;
+    let sorted = false;
+    for (;;) {
+      const lastRow = sheet.getLastRow();
+      if (lastRow <= 1) break;
+      const dates = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      const target = pastYearRows_(dates, currentYear, timeZone);
+      if (!target) break;
+      // 登録のたびに日付順へ並べているので通常は1か所にまとまる。散らばっている時だけ並べ替える。
+      if (target.runs.length > 1) {
+        if (sorted) throw new Error('並べ替え後も前年分の行がまとまりません。');
+        sheet.getRange(2, 1, lastRow - 1, lastColumn).sort({ column: 1, ascending: true });
+        sorted = true;
+        continue;
+      }
+      const year = target.year;
+      const start = target.runs[0][0];
+      const count = target.runs[0][1];
+      const archive = archiveSheet_(ss, sheet, year, lastColumn);
+      // 先に年シートの参照先を切り替える（何度実行しても同じ結果）。
+      const rewritten = pointYearSheet_(ss.getSheetByName(year), archive.getName());
+      const before = archive.getLastRow();
+      props.setProperty(ARCHIVE_PENDING,
+        JSON.stringify({ name: archive.getName(), year: year, before: before, count: count }));
+      sheet.getRange(2 + start, 1, count, lastColumn).copyTo(archive.getRange(before + 1, 1));
+      // 見出し以外の行をすべて削除するとエラーになるため、空行を1行残す。
+      if (sheet.getMaxRows() - 1 <= count) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
+      sheet.deleteRows(2 + start, count);
+      props.deleteProperty(ARCHIVE_PENDING);
+      moved += count;
+      console.log(`${year}年: ${count}行を${archive.getName()}へ移動、${year}シートの参照${rewritten}件を書き換え。`);
+    }
+    if (!moved) {
+      console.log('移す前年以前の明細はありません。');
+      return;
+    }
+    sortAndHideBeforeThisMonth_(sheet);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 前回がコピー後・削除前に止まった場合の後始末。
+// 内訳にその年の行が残っていれば削除されていないので、コピーした分を消してやり直す。
+// 残っていなければ削除済みなので、コピーした分をそのまま使う。
+function recoverArchive_(ss, sheet, props, timeZone) {
+  const raw = props.getProperty(ARCHIVE_PENDING);
+  if (!raw) return;
+  const pending = JSON.parse(raw);
+  const lastRow = sheet.getLastRow();
+  const remaining = lastRow <= 1 ? 0 : sheet.getRange(2, 1, lastRow - 1, 1).getValues()
+    .filter(r => r[0] instanceof Date && !isNaN(r[0].getTime()) &&
+      Utilities.formatDate(r[0], timeZone, 'yyyy') === pending.year).length;
+  const archive = ss.getSheetByName(pending.name);
+  if (archive && remaining >= pending.count && archive.getLastRow() > pending.before) {
+    archive.getRange(pending.before + 1, 1, archive.getLastRow() - pending.before,
+      archive.getMaxColumns()).clear();
+    console.log(`前回途中で止まった${pending.name}のコピーを取り消しました。`);
+  }
+  props.deleteProperty(ARCHIVE_PENDING);
+}
+
+// archivePastDetails を毎月1日の3時台に実行する予約を作る（最初に1回だけ手動実行）。
+// 年単位の予約はないため毎月実行する。前年分がなければ何もしない。
+// 1月1日に前年分がまとまって移り、他の月は後から登録した前年分だけが移る。
+function setupArchiveTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'archivePastDetails')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('archivePastDetails').timeBased()
+    .onMonthDay(1).atHour(3).inTimezone('Asia/Tokyo').create();
+  console.log('毎月1日3時台に archivePastDetails を実行するよう予約しました。');
+}
+
+// 最も古い前年以前の年と、その行の位置を連続範囲 [開始位置, 行数] で返す。なければnull。
+function pastYearRows_(dates, currentYear, timeZone) {
+  const years = dates.map(r => r[0] instanceof Date && !isNaN(r[0].getTime())
+    ? Utilities.formatDate(r[0], timeZone, 'yyyy') : '');
+  const past = years.filter(y => y && y < currentYear).sort();
+  if (!past.length) return null;
+  const year = past[0];
+  const runs = [];
+  years.forEach((y, i) => {
+    if (y !== year) return;
+    const last = runs[runs.length - 1];
+    if (last && last[0] + last[1] === i) last[1]++;
+    else runs.push([i, 1]);
+  });
+  return { year: year, runs: runs };
+}
+
+// 「内訳_YYYY」がなければ作り、見出しがなければ内訳の見出しをコピーする。常に非表示。
+function archiveSheet_(ss, source, year, lastColumn) {
+  const name = '内訳_' + year;
+  const archive = ss.getSheetByName(name) || ss.insertSheet(name, ss.getNumSheets());
+  if (archive.getLastRow() === 0) {
+    source.getRange(1, 1, 1, lastColumn).copyTo(archive.getRange(1, 1));
+  }
+  if (!archive.isSheetHidden()) archive.hideSheet();
+  return archive;
+}
+
+// 年シートの数式の「内訳!」「'内訳'!」を「'内訳_YYYY'!」へ一括置換し、件数を返す。
+// 書き換え済みの「'内訳_YYYY'!」には一致しないので、何度実行しても同じ結果になる。
+function pointYearSheet_(yearSheet, archiveName) {
+  if (!yearSheet) return 0;
+  return ["'内訳'!", '内訳!'].reduce((count, text) => count + yearSheet
+    .createTextFinder(text).matchFormulaText(true).matchCase(true)
+    .replaceAllWith(`'${archiveName}'!`), 0);
+}
+
+// ================================
 // （任意）ログ
 // ================================
 function logToSheet(message) {
