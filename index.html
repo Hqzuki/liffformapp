@@ -57,14 +57,9 @@ $(function () {
     const currentYear = today.getFullYear();
     const currentMonth = today.getMonth() + 1;
 
-    // ===== 次月のデフォルトを安全に決定 =====
-    let defaultYear = currentYear;
-    let defaultMonth = currentMonth;
-    if (currentMonth === 12) {
-        defaultYear = currentYear + 1;
-        defaultMonth = 1;
-    }
-    // ====================================
+    // 初期値は当月
+    const defaultYear = currentYear;
+    const defaultMonth = currentMonth;
 
     // 年の選択肢生成（今年〜5年後）
     let yearOptions = '';
